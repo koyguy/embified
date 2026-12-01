@@ -3,6 +3,7 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isJidGroup,
   isJidStatusBroadcast,
   jidNormalizedUser,
@@ -19,6 +20,7 @@ import * as lids from './lids.ts';
 import { emit, setStatus } from './bus.ts';
 import { markAwaitingLink, mergeHistoryBatch, readStamp, updateMediaStats } from './history.ts';
 import { readWaState, recordWaState } from './wa-state.ts';
+import { resolveWaWebVersion } from './wa-version.ts';
 import type { ChatMessage, MediaKind, WaLinkState } from '../src/types.ts';
 
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || path.join(process.cwd(), 'auth_info'));
@@ -341,7 +343,11 @@ export async function startBaileys() {
   stopped = false;
   fs.mkdirSync(AUTH_DIR, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  const { version, source, fallbackError } = await resolveWaWebVersion({
+    fetchLatestWaWebVersion,
+    fetchLatestBaileysVersion,
+  });
+  logger.info({ version, source, fallbackError: fallbackError ? String((fallbackError as any)?.message || fallbackError) : undefined }, 'WhatsApp Web version');
   const prev = readWaState();
   if (prev) setStatus({ waState: prev.state, waStateSince: prev.since });
 
@@ -400,6 +406,7 @@ export async function startBaileys() {
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = code === DisconnectReason.loggedOut;
+      logger.warn({ code, loggedOut, error: lastDisconnect?.error?.message }, 'WhatsApp connection closed');
       setLinkState(loggedOut ? 'logged_out' : 'disconnected', loggedOut ? 'loggedOut (401)' : `close ${code || 'unknown'}`);
       setStatus({
         connected: false,
