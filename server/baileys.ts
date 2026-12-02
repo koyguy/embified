@@ -31,6 +31,28 @@ const silent = pino({ level: 'silent' });
 const HISTORY_MEDIA_DAYS = Number(process.env.HISTORY_MEDIA_DAYS ?? 45);
 const HISTORY_MEDIA_QUEUE_MAX = Number(process.env.HISTORY_MEDIA_QUEUE_MAX ?? 5000);
 
+const LINK_DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
+const LINK_QR_FILE = path.join(LINK_DATA_DIR, 'link-qr.png');
+const PAIRING_REQUEST_FILE = path.join(LINK_DATA_DIR, 'pairing-request.json');
+const PAIRING_CODE_FILE = path.join(LINK_DATA_DIR, 'link-pairing-code.txt');
+
+async function writeLinkQr(qr: string) {
+  const tmp = `${LINK_QR_FILE}.tmp`;
+  await QRCode.toFile(tmp, qr, { type: 'png', width: 512, margin: 2 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, LINK_QR_FILE);
+}
+
+function clearLinkFiles() {
+  for (const f of [LINK_QR_FILE, PAIRING_CODE_FILE, PAIRING_REQUEST_FILE]) {
+    try {
+      fs.unlinkSync(f);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 let sock: any = null;
 let reconnecting = false;
 let stopped = true;
@@ -387,6 +409,19 @@ export async function startBaileys() {
   installOfflineFlushWatchdog(sock, logger);
   installFrameStats(sock, logger);
   let qrLogged = false;
+  let pairingRequested = false;
+  // Operator link helpers (no API auth needed): every QR rotation is written to DATA_DIR/link-qr.png
+  // (0600), and if DATA_DIR/pairing-request.json = {"phone":"<intl digits>"} exists, an 8-character
+  // pairing code is requested once per socket and written to DATA_DIR/link-pairing-code.txt (0600).
+  const maybeRequestPairingCode = async () => {
+    if (pairingRequested || state.creds?.registered || !fs.existsSync(PAIRING_REQUEST_FILE)) return;
+    pairingRequested = true;
+    const phone = String(JSON.parse(fs.readFileSync(PAIRING_REQUEST_FILE, 'utf8'))?.phone || '').replace(/\D/g, '');
+    if (phone.length < 8) throw new Error('pairing-request.json needs {"phone":"<international digits>"}');
+    const code = await sock.requestPairingCode(phone);
+    fs.writeFileSync(PAIRING_CODE_FILE, `${code}\n${new Date().toISOString()}\n`, { mode: 0o600 });
+    logger.info({ file: PAIRING_CODE_FILE }, 'pairing code ready');
+  };
 
   sock.ev.on('connection.update', async (update: any) => {
     if (stopped) return;
@@ -403,9 +438,12 @@ export async function startBaileys() {
       if (!qrLogged) logger.info('QR ready — scan with the business WhatsApp');
       qrLogged = true;
       setLinkState('qr');
+      writeLinkQr(qr).catch((e) => logger.warn({ err: e?.message }, 'link QR file write failed'));
+      maybeRequestPairingCode().catch((e) => logger.warn({ err: e?.message }, 'pairing code request failed'));
     }
     if (connection === 'open') {
       reconnecting = false;
+      clearLinkFiles();
       const meId = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
       setLinkState('connected');
       setStatus({
