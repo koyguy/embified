@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { EventEmitter } from 'node:events';
-import { installOfflineFlushWatchdog, installStatusAck } from './stanza-guard.ts';
+import { installOfflineBatchPump, installOfflineFlushWatchdog, installStatusAck } from './stanza-guard.ts';
 
 const quiet = { info() {}, warn() {} };
 
@@ -70,5 +70,25 @@ describe('installOfflineFlushWatchdog', () => {
     ev.emit('connection.update', { receivedPendingNotifications: true });
     t.pending.forEach((fn) => fn());
     assert.equal(ev.flushed, 0);
+  });
+});
+
+describe('installOfflineBatchPump', () => {
+  it('asks for the next offline batch when offline frames go quiet, stops on ib offline', () => {
+    const { sock, ws } = fakeSock();
+    const sent: any[] = [];
+    (sock as any).sendNode = async (n: any) => {
+      sent.push(n);
+    };
+    let pending: (() => void) | null = null;
+    const timers = { set: ((fn: () => void) => ((pending = fn), 1)) as any, clear: (() => (pending = null)) as any };
+    installOfflineBatchPump(sock as any, quiet, { quietMs: 10 }, timers);
+    ws.emit('frame', { tag: 'ib', attrs: {}, content: [{ tag: 'offline_preview', attrs: { count: '300' } }] });
+    ws.emit('frame', { tag: 'message', attrs: { offline: '1' } });
+    (pending as any)?.();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].content[0].tag, 'offline_batch');
+    ws.emit('frame', { tag: 'ib', attrs: {}, content: [{ tag: 'offline', attrs: { count: '300' } }] });
+    assert.equal(pending, null);
   });
 });
