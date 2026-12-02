@@ -97,6 +97,10 @@ export function installFrameStats(sock: SockLike & { ws: { on: (e: string, cb: (
     if (f.tag === 'ack' || f.tag === 'notification' || f.tag === 'receipt') key += ':' + (f.attrs?.class || f.attrs?.type || '');
     if (f.attrs?.offline) key += ':offline';
     counts[key] = (counts[key] || 0) + 1;
+    if (f.tag === 'stream:error') {
+      const kids = Array.isArray(f.content) ? f.content.map((c: any) => ({ tag: c?.tag, class: c?.attrs?.class, type: c?.attrs?.type, offline: c?.attrs?.offline })) : undefined;
+      logger.warn({ streamError: kids }, 'stream error detail');
+    }
     if (f.tag === 'ib') logger.info({ ib: key, attrs: Array.isArray(f.content) ? f.content.map((c: any) => c?.attrs) : undefined }, 'ib frame');
   });
   const t = setInterval(() => {
