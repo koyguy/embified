@@ -21,6 +21,7 @@ import { emit, setStatus } from './bus.ts';
 import { markAwaitingLink, mergeHistoryBatch, readStamp, updateMediaStats } from './history.ts';
 import { readWaState, recordWaState } from './wa-state.ts';
 import { resolveWaWebVersion } from './wa-version.ts';
+import { installOfflineFlushWatchdog, installStatusAck } from './stanza-guard.ts';
 import type { ChatMessage, MediaKind, WaLinkState } from '../src/types.ts';
 
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || path.join(process.cwd(), 'auth_info'));
@@ -126,7 +127,16 @@ async function downloadMedia(msg: any, meta: { kind: MediaKind; mimetype: string
 }
 
 async function handleIncoming(msg: any) {
-  if (!msg?.message) return;
+  if (!msg?.message) {
+    // messageStubType 2 = CIPHERTEXT: Baileys could not decrypt (it already sent a retry receipt).
+    if (msg?.messageStubType === 2 && isJidGroup(msg?.key?.remoteJid || '')) {
+      logger.warn(
+        { group: msg.key.remoteJid, id: msg.key.id, reason: msg.messageStubParameters?.[0] },
+        'group message could not be decrypted'
+      );
+    }
+    return;
+  }
   const remoteJid = msg.key?.remoteJid;
   if (!remoteJid || isJidStatusBroadcast(remoteJid)) return;
   if (!isJidGroup(remoteJid)) return;
@@ -371,6 +381,9 @@ export async function startBaileys() {
   });
 
   sock.ev.on('creds.update', saveCreds);
+  // Baileys 6.7.x never acks top-level <status> stanzas -> inbound stalls + 50-min "Stream Errored (ack)".
+  installStatusAck(sock, logger);
+  installOfflineFlushWatchdog(sock, logger);
   let qrLogged = false;
 
   sock.ev.on('connection.update', async (update: any) => {
