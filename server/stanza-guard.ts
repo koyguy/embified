@@ -84,3 +84,28 @@ export function installOfflineFlushWatchdog(
     }
   });
 }
+
+/** Lightweight inbound frame stats (tag/class/offline only; never content) for diagnosing stalls. */
+export function installFrameStats(sock: SockLike & { ws: { on: (e: string, cb: (n: any) => void) => void } }, logger: Logger, everyMs = 60_000) {
+  if (process.env.FRAME_STATS === '0') return;
+  let counts: Record<string, number> = {};
+  let ticks = 0;
+  sock.ws.on('frame', (f: any) => {
+    if (!f || typeof f !== 'object' || !f.tag) return;
+    let key = String(f.tag);
+    if (f.tag === 'ib' && Array.isArray(f.content)) key += ':' + f.content.map((c: any) => c?.tag).join('+');
+    if (f.tag === 'ack' || f.tag === 'notification' || f.tag === 'receipt') key += ':' + (f.attrs?.class || f.attrs?.type || '');
+    if (f.attrs?.offline) key += ':offline';
+    counts[key] = (counts[key] || 0) + 1;
+    if (f.tag === 'ib') logger.info({ ib: key, attrs: Array.isArray(f.content) ? f.content.map((c: any) => c?.attrs) : undefined }, 'ib frame');
+  });
+  const t = setInterval(() => {
+    ticks++;
+    if (Object.keys(counts).length) logger.info({ frames: counts }, 'inbound frame stats');
+    counts = {};
+    if (ticks > 30) clearInterval(t);
+  }, everyMs);
+  sock.ev.on('connection.update', (u: any) => {
+    if (u?.connection === 'close') clearInterval(t);
+  });
+}
