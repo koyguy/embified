@@ -109,3 +109,77 @@ export function installFrameStats(sock: SockLike & { ws: { on: (e: string, cb: (
     if (u?.connection === 'close') clearInterval(t);
   });
 }
+
+/**
+ * WhatsApp delivers a large offline backlog in batches: after `<ib><offline_preview count=N/>`
+ * the client asks for `<offline_batch count=100/>`, and must ask again for each next batch.
+ * Baileys 6.7.x asks only once, so with a backlog > ~100 nodes delivery stops after the first
+ * batch, `ib,,offline` never arrives and the rest (incl. new live messages) stays held back.
+ * This pump asks for the next batch whenever offline frames go quiet before the backlog is done.
+ */
+export function installOfflineBatchPump(
+  sock: SockLike & { sendNode: (n: any) => Promise<void> },
+  logger: Logger,
+  opts: { quietMs?: number; batch?: number; maxRequests?: number } = {},
+  timers: { set: typeof setTimeout; clear: typeof clearTimeout } = { set: setTimeout, clear: clearTimeout }
+) {
+  const quietMs = opts.quietMs ?? Number(process.env.OFFLINE_BATCH_QUIET_MS ?? 3000);
+  const batch = opts.batch ?? 100;
+  const maxRequests = opts.maxRequests ?? 500;
+  let active = false;
+  let requests = 0;
+  let received = 0;
+  let expected = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const stop = () => {
+    active = false;
+    if (timer) timers.clear(timer);
+    timer = null;
+  };
+  const arm = () => {
+    if (!active) return;
+    if (timer) timers.clear(timer);
+    timer = timers.set(() => {
+      timer = null;
+      if (!active) return;
+      if (requests >= maxRequests) {
+        logger.warn({ requests, received, expected }, 'offline batch pump gave up');
+        return stop();
+      }
+      requests++;
+      if (requests === 1 || requests % 5 === 0) logger.info({ requests, received, expected }, 'requesting next offline batch');
+      sock
+        .sendNode({ tag: 'ib', attrs: {}, content: [{ tag: 'offline_batch', attrs: { count: String(batch) } }] })
+        .catch((e: any) => logger.warn({ err: e?.message }, 'offline batch request failed'));
+      arm();
+    }, quietMs);
+  };
+
+  sock.ws.on('frame', (f: any) => {
+    if (!f || typeof f !== 'object') return;
+    if (f.tag === 'ib' && Array.isArray(f.content)) {
+      const tags = f.content.map((c: any) => c?.tag);
+      if (tags.includes('offline_preview')) {
+        const prev = f.content.find((c: any) => c?.tag === 'offline_preview');
+        expected = Number(prev?.attrs?.count || 0);
+        received = 0;
+        requests = 0;
+        active = true;
+        arm();
+      }
+      if (tags.includes('offline')) {
+        if (active) logger.info({ requests, received, expected }, 'offline backlog drained');
+        stop();
+      }
+      return;
+    }
+    if (active && f.attrs?.offline) {
+      received++;
+      arm();
+    }
+  });
+  sock.ev.on('connection.update', (u: any) => {
+    if (u?.connection === 'close') stop();
+  });
+}

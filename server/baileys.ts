@@ -21,7 +21,7 @@ import { emit, setStatus } from './bus.ts';
 import { markAwaitingLink, mergeHistoryBatch, readStamp, updateMediaStats } from './history.ts';
 import { readWaState, recordWaState } from './wa-state.ts';
 import { resolveWaWebVersion } from './wa-version.ts';
-import { installFrameStats, installOfflineFlushWatchdog, installStatusAck } from './stanza-guard.ts';
+import { installFrameStats, installOfflineBatchPump, installOfflineFlushWatchdog, installStatusAck } from './stanza-guard.ts';
 import type { ChatMessage, MediaKind, WaLinkState } from '../src/types.ts';
 
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || path.join(process.cwd(), 'auth_info'));
@@ -383,6 +383,7 @@ export async function startBaileys() {
   sock.ev.on('creds.update', saveCreds);
   // Baileys 6.7.x never acks top-level <status> stanzas -> inbound stalls + 50-min "Stream Errored (ack)".
   installStatusAck(sock, logger);
+  installOfflineBatchPump(sock, logger);
   installOfflineFlushWatchdog(sock, logger);
   installFrameStats(sock, logger);
   let qrLogged = false;
