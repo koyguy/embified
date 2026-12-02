@@ -578,3 +578,90 @@ export async function requestBackfill(opts: { since: string; count?: number; gro
   logger.info({ since: opts.since, requested: results.filter((r) => r.requested).length, groups: results.length }, 'history backfill requested');
   return results;
 }
+
+/* ---------------- file-triggered gap backfill ---------------- */
+
+const BACKFILL_REQUEST_FILE = path.join(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'backfill-request.json');
+let backfillRunning = false;
+
+function earliestAtOrAfter(groupId: string, sinceMs: number) {
+  return store
+    .loadMessages(groupId)
+    .filter((m) => Date.parse(m.timestamp) >= sinceMs)
+    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0];
+}
+
+/**
+ * Operator-triggered backfill (no API auth needed, no auth/session files touched): drop
+ * `backfill-request.json` = {"since": ISO, "groups": [jid...], "pages": 20, "count": 50, "waitMs": 25000}
+ * into DATA_DIR. While connected, each group is paged backwards with ON_DEMAND history requests
+ * anchored on the earliest stored message at/after `since`, until the anchor stops moving or
+ * `pages` is reached. The file is then renamed to backfill-request.done-<ts>.json with results.
+ */
+export async function runBackfillRequestFile() {
+  if (backfillRunning || !sock?.user || !fs.existsSync(BACKFILL_REQUEST_FILE)) return;
+  backfillRunning = true;
+  const started = new Date().toISOString();
+  const out: any = { started, groups: {} as Record<string, any> };
+  try {
+    const req = JSON.parse(fs.readFileSync(BACKFILL_REQUEST_FILE, 'utf8'));
+    const sinceMs = Date.parse(req.since);
+    if (!Number.isFinite(sinceMs)) throw new Error('invalid since');
+    const pages = Math.max(1, Math.min(Number(req.pages) || 20, 100));
+    const count = Math.max(1, Math.min(Number(req.count) || 50, 50));
+    const waitMs = Math.max(5000, Math.min(Number(req.waitMs) || 25000, 120000));
+    const groups: string[] = Array.isArray(req.groups) && req.groups.length ? req.groups : store.listGroupIdsWithChats();
+    out.request = { since: req.since, pages, count, waitMs, groups };
+    logger.info(out.request, 'backfill request file picked up');
+    for (const groupId of groups) {
+      const g: any = { pages: [], before: store.loadMessages(groupId).length };
+      out.groups[groupId] = g;
+      let lastAnchor = '';
+      for (let i = 0; i < pages && sock?.user; i++) {
+        const anchor = earliestAtOrAfter(groupId, sinceMs);
+        if (!anchor) {
+          g.stop = 'no stored message after since to anchor on';
+          break;
+        }
+        if (anchor.id === lastAnchor) {
+          g.stop = 'anchor did not move (no older messages returned)';
+          break;
+        }
+        lastAnchor = anchor.id;
+        try {
+          await sock.fetchMessageHistory(
+            count,
+            { remoteJid: groupId, id: anchor.id, fromMe: anchor.fromMe },
+            Math.floor(Date.parse(anchor.timestamp) / 1000)
+          );
+          g.pages.push({ anchorAt: anchor.timestamp });
+        } catch (e: any) {
+          g.stop = 'request failed: ' + (e?.message || 'error');
+          break;
+        }
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+      const first = earliestAtOrAfter(groupId, sinceMs);
+      g.after = store.loadMessages(groupId).length;
+      g.earliestAfterSince = first?.timestamp;
+      logger.info({ groupId, pages: g.pages.length, added: g.after - g.before, earliestAfterSince: g.earliestAfterSince, stop: g.stop }, 'backfill group done');
+    }
+  } catch (e: any) {
+    out.error = e?.message || String(e);
+    logger.warn({ err: out.error }, 'backfill request failed');
+  } finally {
+    out.finished = new Date().toISOString();
+    try {
+      const done = BACKFILL_REQUEST_FILE.replace(/\.json$/, `.done-${started.replace(/[-:]/g, '').replace(/\..+/, '')}.json`);
+      fs.writeFileSync(done, JSON.stringify(out, null, 2));
+      fs.unlinkSync(BACKFILL_REQUEST_FILE);
+    } catch {
+      /* ignore */
+    }
+    backfillRunning = false;
+  }
+}
+
+setInterval(() => {
+  if (!stopped) runBackfillRequestFile().catch((e) => logger.warn({ err: e?.message }, 'backfill poll'));
+}, 60_000).unref?.();
