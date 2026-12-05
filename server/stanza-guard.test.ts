@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { EventEmitter } from 'node:events';
-import { installOfflineBatchPump, installOfflineFlushWatchdog, installStatusAck } from './stanza-guard.ts';
+import { installMessageAck, installOfflineBatchPump, installOfflineFlushWatchdog, installStatusAck } from './stanza-guard.ts';
 
 const quiet = { info() {}, warn() {} };
 
@@ -90,5 +90,36 @@ describe('installOfflineBatchPump', () => {
     assert.equal(sent[0].content[0].tag, 'offline_batch');
     ws.emit('frame', { tag: 'ib', attrs: {}, content: [{ tag: 'offline', attrs: { count: '300' } }] });
     assert.equal(pending, null);
+  });
+});
+
+describe('installMessageAck', () => {
+  it('sends one plain ack (code 0, no content) per inbound message stanza after the delay', async () => {
+    const { sock, ws, acks } = fakeSock();
+    const pending: Array<() => void> = [];
+    const stats = installMessageAck(sock as any, quiet, 10, { set: ((fn: () => void) => (pending.push(fn), 1)) as any });
+    const frame = { tag: 'message', attrs: { id: 'M1', from: '123@g.us', participant: '9@lid', type: 'media' }, content: [{ tag: 'enc' }] };
+    ws.emit('frame', frame);
+    ws.emit('frame', frame);
+    ws.emit('frame', { tag: 'receipt', attrs: { id: 'R1', from: 'x' } });
+    assert.equal(pending.length, 1);
+    pending.forEach((fn) => fn());
+    await new Promise((r) => setImmediate(r));
+    assert.equal(acks.length, 1);
+    assert.equal(acks[0].code, 0);
+    assert.equal(acks[0].node.attrs.id, 'M1');
+    assert.equal(acks[0].node.content, undefined);
+    assert.equal(stats.acked, 1);
+  });
+
+  it('skips acks once the connection closed', async () => {
+    const { sock, ws, ev, acks } = fakeSock();
+    const pending: Array<() => void> = [];
+    installMessageAck(sock as any, quiet, 10, { set: ((fn: () => void) => (pending.push(fn), 1)) as any });
+    ws.emit('frame', { tag: 'message', attrs: { id: 'M2', from: 'a@s.whatsapp.net' } });
+    ev.emit('connection.update', { connection: 'close' });
+    pending.forEach((fn) => fn());
+    await new Promise((r) => setImmediate(r));
+    assert.equal(acks.length, 0);
   });
 });
