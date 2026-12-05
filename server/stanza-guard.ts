@@ -187,3 +187,50 @@ export function installOfflineBatchPump(
     if (u?.connection === 'close') stop();
   });
 }
+
+/**
+ * Baileys 6.7.24 answers an inbound <message> only with a <receipt>, and sends nothing at all when
+ * a message fails to decrypt and its retry budget is used up (sendRetryRequest returns early), when
+ * an undecryptable message carries <unavailable>, or when handling throws. WhatsApp then waits for
+ * an `<ack class="message">` and ~50 min later ends the stream: `Stream Errored (ack)` with
+ * `{tag:"ack",class:"message",type:"media"|"text"}`. whatsmeow acks every message node after
+ * handling it; we do the same: a plain ack (no error, no type, via sendMessageAck(node, 0)) for each
+ * inbound message stanza, `delayMs` after it arrives so Baileys has decrypted it first. An extra ack
+ * for a message that already got a receipt is harmless; nothing is dropped or NACKed.
+ */
+export function installMessageAck(
+  sock: SockLike & { ws: SockLike['ws'] & { isOpen?: boolean } },
+  logger: Logger,
+  delayMs = Number(process.env.MESSAGE_ACK_DELAY_MS ?? 15_000),
+  timers: { set: typeof setTimeout } = { set: setTimeout }
+) {
+  const stats = { acked: 0, failed: 0 };
+  if (process.env.MESSAGE_ACK === '0') return stats;
+  const seen = new Set<string>();
+  let closed = false;
+  sock.ev.on('connection.update', (u: any) => {
+    if (u?.connection === 'close') closed = true;
+  });
+  sock.ws.on('frame', (f: any) => {
+    if (!f || f.tag !== 'message' || !f.attrs?.id || !f.attrs?.from) return;
+    const key = `${f.attrs.from}|${f.attrs.participant || ''}|${f.attrs.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (seen.size > 5000) seen.delete(seen.values().next().value as string);
+    const node: Node = { tag: 'message', attrs: { ...f.attrs }, content: undefined };
+    timers.set(() => {
+      if (closed || sock.ws.isOpen === false) return;
+      sock
+        .sendMessageAck(node, 0)
+        .then(() => {
+          stats.acked++;
+          if (stats.acked === 1 || stats.acked % 100 === 0) logger.info({ acked: stats.acked }, 'acked <message> stanzas');
+        })
+        .catch((e: any) => {
+          stats.failed++;
+          logger.warn({ err: e?.message }, 'message stanza ack failed');
+        });
+    }, delayMs);
+  });
+  return stats;
+}
